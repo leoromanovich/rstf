@@ -1,12 +1,14 @@
 # Inference recipes
 
 Конфиги сгруппированы по движку, модели и особенностям запуска.
-Все самостоятельные recipes включают SMG и Collector с фильтрацией содержимого.
+Основные recipes включают SMG и Collector с фильтрацией содержимого.
+Двухузловой PD-пример `sglang/pddisagg` содержит SMG и endpoints метрик; Collector/OTLP в нём не настроен.
 Локальные варианты также включают Jaeger; большие отправляют traces во внешнюю
 инфраструктуру. OWUI и LiteLLM для больших моделей уже должны быть настроены.
 
 | Движок / рецепт | Телеметрия | Особенности |
 | --- | --- | --- |
+| [sglang/pddisagg](sglang/pddisagg/README.md) | endpoints метрик | GLM-5.3 NVFP4, 2×HGX B300, 2×P4 + D8, 400K, общий RAM/SSD Store на локальных RAID-томах; GPU-проверка требуется |
 | [sglang/deepseek-v4-flash-vision-hgx-h200](sglang/deepseek-v4-flash-vision-hgx-h200/README.md) | внешний OTLP | 8×H200, DPA8/TP8, SSD HiCache |
 | [sglang/glm-5.1-nvfp4-hicache](sglang/glm-5.1-nvfp4-hicache/README.md) | внешний OTLP | TP8/DP8, три cache tiers |
 | [sglang/glm-5.1-nvfp4-mooncake-b200](sglang/glm-5.1-nvfp4-mooncake-b200/README.md) | внешний OTLP | TP8/DP8, Mooncake SSD, B200 |
@@ -45,5 +47,5 @@
 проще клонировать весь репозиторий. Публичный default restart — `unless-stopped`;
 локальный эксперимент запускается с `--experiment` (временный `restart: "no"`).
 
-GLM recipes в этой ветке содержат GLM-5.1. Рекомендации GLM-5.2 из исторических
+GLM recipes в этой ветке содержат GLM-5.1 и новый GLM-5.3 PD-пример в `sglang/pddisagg` с отмеченной необходимостью GPU-проверки. Рекомендации GLM-5.2 из исторических
 заметок не означают наличие проверенного GLM-5.2 Compose в этом каталоге.

@@ -1,0 +1,345 @@
+# GLM-5.3 NVFP4 / 400000 tokens / SGLang v0.5.23 + Mooncake 0.3.13.post1
+# Все настройки заданы прямо в YAML: без .env, anchors и генерации.
+# ADAPT: заменить ВСЕ вхождения IP, host paths, HCA и при необходимости GPU IDs.
+# SSD: один большой локальный NVMe filesystem на ноду (RAID собран на хосте).
+# ADAPT RAID: /mnt/nvme заменить на mountpoint готового тома. Бюджет Store: 8 clients x 1 TB = 8 TB/ноду.
+# Том уже должен быть смонтирован; полезную ёмкость считать после RAID и filesystem.
+# Запускать только на предназначенной ноде; порядок запуска в README.md.
+# name сохранён для существующего Docker Compose project; смену mount/quota применять в окно перезапуска.
+
+name: glm53-pd
+services:
+
+  # Нода A: CPU-координатор общего Store; данные хранятся у clients.
+  store-master:
+    image: lmsysorg/sglang:v0.5.23@sha256:f832b5c39559c9caa900b22ad37c76fcce66470676855c42052102c537812f1f
+    # ADAPT: TCP :50051 должен быть доступен всем Store clients двух нод.
+    network_mode: host
+    restart: unless-stopped
+    entrypoint: ["mooncake_master"]
+    command: >-
+      --enable_offload=true
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1',50051),5).close()"]
+      timeout: 6s
+      interval: 10s
+      retries: 12
+    logging:
+      driver: json-file
+      options:
+        max-file: '5'
+        max-size: 100m
+
+  # Нода A: P0, GPU0-3; SSD-каталог p0 на общем локальном RAID-томе.
+  p0:
+    # Пин engine image синхронизировать между P/D и master.
+    image: lmsysorg/sglang:v0.5.23@sha256:f832b5c39559c9caa900b22ad37c76fcce66470676855c42052102c537812f1f
+    user: '0:0'
+    network_mode: host
+    ipc: host
+    restart: unless-stopped
+    devices:
+    - "/dev/infiniband:/dev/infiniband"
+    cap_add: ["IPC_LOCK"]
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    environment:
+      HF_HUB_OFFLINE: '1'
+      MC_FORCE_HCA: '1'
+      # ADAPT: собственный private IP этой ноды; повторяется в SGLANG_HOST_IP и --host.
+      MOONCAKE_LOCAL_HOSTNAME: 192.168.10.11
+      MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY: fifo
+      # ADAPT: три SSD-лимита НА CLIENT. 8 clients x 1 TB = 8 TB/ноду; проверить запас на RAID-томе.
+      MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES: '1000000000000'
+      MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE: '1000000000000'
+      MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR: bucket_storage_backend
+      MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES: '1000000000000'
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT: '7200'
+      SGLANG_DISAGGREGATION_WAITING_TIMEOUT: '7200'
+      SGLANG_HOST_IP: 192.168.10.11
+      TRANSFORMERS_OFFLINE: '1'
+    volumes:
+    # ADAPT: путь к полному локальному snapshot; одинаковые веса на обеих нодах.
+    - type: bind
+      source: "/srv/models/GLM-5.3-NVFP4/e3b8f9f2fad29727dfa95e766c5cac18ea1414bf"
+      target: "/model"
+      read_only: true
+      bind:
+        create_host_path: false
+    # ADAPT RAID: один каталог на уже смонтированном большом NVMe filesystem хоста.
+    # P0/P1/D и rank-каталоги создаются внутри автоматически; отдельных rank mounts нет.
+    - type: bind
+      source: "/mnt/nvme/mooncake"
+      target: "/nvme/mooncake"
+      bind:
+        create_host_path: false
+    # ADAPT: kernel cache на том же RAID-томе; расход сверх SSD-квот Store.
+    - type: bind
+      source: "/mnt/nvme/mooncake/.kernel-cache"
+      target: "/root/.cache"
+      bind:
+        create_host_path: false
+    depends_on:
+      store-master:
+        condition: service_healthy
+    entrypoint: ["env", "-u", "MC_FORCE_TCP", "python3", "-m", "sglang.launch_server"]
+    # ADAPT RAM: 128 GB L2 на rank; 8 ranks/ноду -> 1024 GB плюс sidecars.
+    # ADAPT: IP этой ноды; HTTP/healthcheck должны использовать тот же адрес.
+    # ADAPT HCA: реальные имена из ibv_devices и близость к видимым CUDA ordinals.
+    # ADAPT JSON: адрес общего master на A и локальные Store HCA.
+    # global_segment_size: 64 GiB НА CLIENT; 512 GiB/ноду.
+    # extra_backend_tag одинаковый у всех P/D; ssd_offload_path - логический container path.
+    command: >-
+      --model-path /model
+      --tokenizer-path /model
+      --served-model-name glm53
+      --trust-remote-code
+      --context-length 400000
+      --pp-size 1
+      --dcp-size 1
+      --kv-cache-dtype fp8_e4m3
+      --page-size 64
+      --attention-backend dsa
+      --dsa-prefill-backend trtllm
+      --dsa-decode-backend trtllm
+      --moe-a2a-backend none
+      --disable-shared-experts-fusion
+      --enable-dp-lm-head
+      --speculative-algorithm EAGLE
+      --speculative-num-steps 3
+      --speculative-eagle-topk 1
+      --speculative-num-draft-tokens 4
+      --reasoning-parser glm45
+      --tool-call-parser glm47
+      --default-chat-template-kwargs '{"reasoning_effort":"high"}'
+      --disaggregation-transfer-backend mooncake
+      --enable-hierarchical-cache
+      --hicache-host-memory-mode cache
+      --hicache-size 128
+      --hicache-write-policy write_through
+      --hicache-io-backend direct
+      --hicache-mem-layout page_first_direct
+      --hicache-storage-backend mooncake
+      --hicache-storage-prefetch-policy timeout
+      --watchdog-timeout 7200
+      --enable-metrics
+      --tp-size 4
+      --attn-dp-size 4
+      --ep-size 4
+      --moe-runner-backend flashinfer_trtllm_routed
+      --mem-fraction-static 0.86
+      --chunked-prefill-size 16384
+      --max-prefill-tokens 32768
+      --max-running-requests 32
+      --cuda-graph-backend-decode disabled
+      --cuda-graph-backend-prefill disabled
+      --disable-overlap-schedule
+      --disaggregation-mode prefill
+      --host 192.168.10.11
+      --port 30000
+      --disaggregation-bootstrap-port 8998
+      --disaggregation-ib-device '{"0":"mlx5_0","1":"mlx5_1","2":"mlx5_2","3":"mlx5_3"}'
+      --hicache-storage-backend-extra-config '{"master_server_address":"192.168.10.11:50051","metadata_server":"P2PHANDSHAKE","protocol":"rdma","device_name":"mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7","standalone_storage":false,"global_segment_size":"64gb","extra_backend_tag":"glm53-e3b8f9f-fp8e4m3-p64-pfd-dsa-eagle314-v1","enable_ssd_offload":true,"ssd_offload_path":"/nvme/mooncake/p0"}'
+    # ADAPT GPU: фактические индексы/UUID выделяемых GPU; P1 видит свои GPU как 0-3.
+    deploy:
+      resources:
+        reservations:
+          devices:
+          - capabilities:
+            - gpu
+            driver: nvidia
+            device_ids: ["0", "1", "2", "3"]
+    # ADAPT: IP/порт проверки должны совпадать с --host/--port выше.
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://192.168.10.11:30000/ready',timeout=30).read()"]
+      timeout: 35s
+      interval: 30s
+      retries: 5
+      start_period: 2h0m0s
+    logging:
+      driver: json-file
+      options:
+        max-file: '5'
+        max-size: 100m
+
+  # Нода A: P1, GPU4-7; SSD-каталог p1 на том же локальном RAID-томе.
+  p1:
+    # Пин engine image синхронизировать между P/D и master.
+    image: lmsysorg/sglang:v0.5.23@sha256:f832b5c39559c9caa900b22ad37c76fcce66470676855c42052102c537812f1f
+    user: '0:0'
+    network_mode: host
+    ipc: host
+    restart: unless-stopped
+    devices:
+    - "/dev/infiniband:/dev/infiniband"
+    cap_add: ["IPC_LOCK"]
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    environment:
+      HF_HUB_OFFLINE: '1'
+      MC_FORCE_HCA: '1'
+      # ADAPT: собственный private IP этой ноды; повторяется в SGLANG_HOST_IP и --host.
+      MOONCAKE_LOCAL_HOSTNAME: 192.168.10.11
+      MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY: fifo
+      # ADAPT: три SSD-лимита НА CLIENT. 8 clients x 1 TB = 8 TB/ноду; проверить запас на RAID-томе.
+      MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES: '1000000000000'
+      MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE: '1000000000000'
+      MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR: bucket_storage_backend
+      MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES: '1000000000000'
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT: '7200'
+      SGLANG_DISAGGREGATION_WAITING_TIMEOUT: '7200'
+      SGLANG_HOST_IP: 192.168.10.11
+      TRANSFORMERS_OFFLINE: '1'
+    volumes:
+    # ADAPT: путь к полному локальному snapshot; одинаковые веса на обеих нодах.
+    - type: bind
+      source: "/srv/models/GLM-5.3-NVFP4/e3b8f9f2fad29727dfa95e766c5cac18ea1414bf"
+      target: "/model"
+      read_only: true
+      bind:
+        create_host_path: false
+    # ADAPT RAID: один каталог на уже смонтированном большом NVMe filesystem хоста.
+    # P0/P1/D и rank-каталоги создаются внутри автоматически; отдельных rank mounts нет.
+    - type: bind
+      source: "/mnt/nvme/mooncake"
+      target: "/nvme/mooncake"
+      bind:
+        create_host_path: false
+    # ADAPT: kernel cache на том же RAID-томе; расход сверх SSD-квот Store.
+    - type: bind
+      source: "/mnt/nvme/mooncake/.kernel-cache"
+      target: "/root/.cache"
+      bind:
+        create_host_path: false
+    depends_on:
+      store-master:
+        condition: service_healthy
+    entrypoint: ["env", "-u", "MC_FORCE_TCP", "python3", "-m", "sglang.launch_server"]
+    # ADAPT RAM: 128 GB L2 на rank; 8 ranks/ноду -> 1024 GB плюс sidecars.
+    # ADAPT: IP этой ноды; HTTP/healthcheck должны использовать тот же адрес.
+    # ADAPT HCA: реальные имена из ibv_devices и близость к видимым CUDA ordinals.
+    # ADAPT JSON: адрес общего master на A и локальные Store HCA.
+    # global_segment_size: 64 GiB НА CLIENT; 512 GiB/ноду.
+    # extra_backend_tag одинаковый у всех P/D; ssd_offload_path - логический container path.
+    command: >-
+      --model-path /model
+      --tokenizer-path /model
+      --served-model-name glm53
+      --trust-remote-code
+      --context-length 400000
+      --pp-size 1
+      --dcp-size 1
+      --kv-cache-dtype fp8_e4m3
+      --page-size 64
+      --attention-backend dsa
+      --dsa-prefill-backend trtllm
+      --dsa-decode-backend trtllm
+      --moe-a2a-backend none
+      --disable-shared-experts-fusion
+      --enable-dp-lm-head
+      --speculative-algorithm EAGLE
+      --speculative-num-steps 3
+      --speculative-eagle-topk 1
+      --speculative-num-draft-tokens 4
+      --reasoning-parser glm45
+      --tool-call-parser glm47
+      --default-chat-template-kwargs '{"reasoning_effort":"high"}'
+      --disaggregation-transfer-backend mooncake
+      --enable-hierarchical-cache
+      --hicache-host-memory-mode cache
+      --hicache-size 128
+      --hicache-write-policy write_through
+      --hicache-io-backend direct
+      --hicache-mem-layout page_first_direct
+      --hicache-storage-backend mooncake
+      --hicache-storage-prefetch-policy timeout
+      --watchdog-timeout 7200
+      --enable-metrics
+      --tp-size 4
+      --attn-dp-size 4
+      --ep-size 4
+      --moe-runner-backend flashinfer_trtllm_routed
+      --mem-fraction-static 0.86
+      --chunked-prefill-size 16384
+      --max-prefill-tokens 32768
+      --max-running-requests 32
+      --cuda-graph-backend-decode disabled
+      --cuda-graph-backend-prefill disabled
+      --disable-overlap-schedule
+      --disaggregation-mode prefill
+      --host 192.168.10.11
+      --port 30002
+      --disaggregation-bootstrap-port 8999
+      --disaggregation-ib-device '{"0":"mlx5_4","1":"mlx5_5","2":"mlx5_6","3":"mlx5_7"}'
+      --hicache-storage-backend-extra-config '{"master_server_address":"192.168.10.11:50051","metadata_server":"P2PHANDSHAKE","protocol":"rdma","device_name":"mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7","standalone_storage":false,"global_segment_size":"64gb","extra_backend_tag":"glm53-e3b8f9f-fp8e4m3-p64-pfd-dsa-eagle314-v1","enable_ssd_offload":true,"ssd_offload_path":"/nvme/mooncake/p1"}'
+    # ADAPT GPU: фактические индексы/UUID выделяемых GPU; P1 видит свои GPU как 0-3.
+    deploy:
+      resources:
+        reservations:
+          devices:
+          - capabilities:
+            - gpu
+            driver: nvidia
+            device_ids: ["4", "5", "6", "7"]
+    # ADAPT: IP/порт проверки должны совпадать с --host/--port выше.
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://192.168.10.11:30002/ready',timeout=30).read()"]
+      timeout: 35s
+      interval: 30s
+      retries: 5
+      start_period: 2h0m0s
+    logging:
+      driver: json-file
+      options:
+        max-file: '5'
+        max-size: 100m
+
+  # Нода A: CPU gateway; cache_aware на обеих стадиях.
+  smg:
+    image: lightseekorg/smg:1.15.0
+    network_mode: host
+    restart: unless-stopped
+    entrypoint: ["python3", "-m", "smg.launch_router"]
+    # ADAPT: private IP A; тот же адрес в healthcheck ниже.
+    # ADAPT: два адреса P на A и их bootstrap-порты.
+    # ADAPT: адрес D на B. Дополнительные D можно зарегистрировать через POST /workers.
+    # ADAPT: минимальная готовность в DP-ranks; сейчас P=8 и D=8.
+    command: >-
+      --host 192.168.10.11
+      --port 30001
+      --prometheus-port 9234
+      --pd-disaggregation
+      --dp-aware
+      --prefill http://192.168.10.11:30000 8998
+      --prefill http://192.168.10.11:30002 8999
+      --decode http://192.168.10.12:30000
+      --prefill-policy cache_aware
+      --decode-policy cache_aware
+      --prefill-min-ready-workers 8
+      --decode-min-ready-workers 8
+      --worker-startup-timeout-secs 7200
+      --request-timeout-secs 7200
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://192.168.10.11:30001/readiness',timeout=10).read()"]
+      timeout: 15s
+      interval: 30s
+      retries: 5
+      start_period: 2h0m0s
+    logging:
+      driver: json-file
+      options:
+        max-file: '5'
+        max-size: 100m
+

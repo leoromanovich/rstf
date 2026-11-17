@@ -1,0 +1,7 @@
+{
+  "model": "glm53",
+  "messages": [{"role": "user", "content": "Вычисли 17 × 19. Дай короткий ответ."}],
+  "temperature": 0,
+  "max_tokens": 4096,
+  "stream": true
+}
