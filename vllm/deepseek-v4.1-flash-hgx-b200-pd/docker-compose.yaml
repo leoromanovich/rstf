@@ -1,0 +1,249 @@
+name: deepseek-v41-flash-vllm-b200
+
+services:
+  mooncake-master:
+    image: vllm/vllm-openai:v0.34.0
+    network_mode: host
+    init: true
+    entrypoint: [mooncake_master]
+    command: >-
+      --rpc_address=127.0.0.1
+      --rpc_port=50151
+      --metrics_host=127.0.0.1
+      --enable_offload=true
+      --offload_on_evict=true
+      --offloading_queue_limit=500000
+      --offload_cap_ratio=0.8
+    healthcheck:
+      test: [CMD, python3, -c, "import socket; socket.create_connection(('127.0.0.1', 50151), timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  mooncake-store:
+    image: vllm/vllm-openai:v0.34.0
+    network_mode: host
+    ipc: host
+    init: true
+    entrypoint: [mooncake_client]
+    depends_on:
+      mooncake-master: {condition: service_healthy}
+    environment:
+      MOONCAKE_OFFLOAD_FILE_STORAGE_PATH: /kv-ssd
+      MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR: bucket_storage_backend
+      MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY: lru
+      MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES: "6300000000000"
+      MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE: "6300000000000"
+      MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES: "6300000000000"
+    volumes:
+      - type: bind
+        source: /mnt/kv-b200/vllm
+        target: /kv-ssd
+        bind:
+          create_host_path: false
+    # Один пул KV на 2128 ГиБ. Обе таблицы Engram и служебный резерв учтены отдельно.
+    command: >-
+      --master_server_address=127.0.0.1:50151
+      --metadata_server=P2PHANDSHAKE
+      --host=127.0.0.1:50153
+      --port=50152
+      --protocol=tcp
+      --global_segment_size=2128GB
+      --enable_offload=true
+      --threads=8
+    healthcheck:
+      test: [CMD, python3, -c, "import socket; socket.create_connection(('127.0.0.1', 50152), timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      start_period: 2m
+      retries: 24
+
+  prefill:
+    image: vllm/vllm-openai:v0.34.0
+    network_mode: host
+    ipc: host
+    pid: host
+    uts: host
+    init: true
+    gpus: all
+    cap_add: [IPC_LOCK]
+    ulimits:
+      memlock: {soft: -1, hard: -1}
+    entrypoint: [vllm, serve, /weights]
+    depends_on:
+      mooncake-store: {condition: service_healthy}
+    environment:
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      HF_HUB_OFFLINE: "1"
+      PYTHONHASHSEED: "0"
+      VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+      VLLM_USE_RUST_FRONTEND: "0"
+      VLLM_NIXL_SIDE_CHANNEL_HOST: 127.0.0.1
+      VLLM_NIXL_SIDE_CHANNEL_PORT: "30131"
+      UCX_TLS: sm,self,cuda_copy,cuda_ipc
+      UCX_PROTO_INFO: "y"
+      UCX_CUDA_IPC_ENABLE_MNNVL: "n"
+      MOONCAKE_CONFIG_PATH: /etc/mooncake/store.json
+      VLLM_MOONCAKE_STORE_TIER_LOG: "1"
+    volumes:
+      - type: bind
+        source: /models/DeepSeek-V4.1-Flash
+        target: /weights
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./mooncake.vllm-b200.json
+        target: /etc/mooncake/store.json
+        read_only: true
+        bind:
+          create_host_path: false
+    # Prefill читает историю из Mooncake и обрабатывает новый ввод. Таблицы Engram размещены в ОЗУ.
+    # На шаг доступно 32 768 токенов суммарно, до 64 запросов.
+    command: >-
+      --host 127.0.0.1
+      --port 30031
+      --distributed-executor-backend mp
+      --device-ids 0,1,2,3
+      --served-model-name deepseek-ai/DeepSeek-V4.1-Flash
+      --tokenizer-mode deepseek_v41
+      --reasoning-parser deepseek_v41
+      --default-chat-template-kwargs '{"reasoning_effort":50}'
+      --tool-call-parser deepseek_v41
+      --enable-auto-tool-choice
+      --tensor-parallel-size 4
+      --enable-expert-parallel
+      --enable-ep-weight-filter
+      --enable-eplb
+      --eplb-config '{"communicator":"torch_gloo"}'
+      --kernel-config '{"moe_backend":"deep_gemm_mega_moe"}'
+      --attention-config '{"backend":"FLASHMLA_MEGA_ATTN_DSV41","indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}'
+      --engram-config '{"cpu_offload":true}'
+      --speculative-config '{"method":"dspark","num_speculative_tokens":3,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}'
+      --max-model-len 400000
+      --gpu-memory-utilization 0.90
+      --kv-cache-dtype nvfp4_ds_mla
+      --enable-prefix-caching
+      --no-enable-extensible-kv-cache
+      --prefix-cache-retention-interval 1024
+      --enable-chunked-prefill
+      --max-num-batched-tokens 32768
+      --long-prefill-token-threshold 4096
+      --long-prefill-token-threshold-adaptive
+      --max-num-seqs 64
+      --compilation-config '{"max_prefill_cudagraph_capture_tokens":512}'
+      --kv-transfer-config.kv_connector MultiConnector
+      --kv-transfer-config.kv_role kv_producer
+      --kv-transfer-config.kv_load_failure_policy recompute
+      --kv-transfer-config.kv_connector_extra_config.connectors '[{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_buffer_device":"cuda","kv_connector_extra_config":{"backends":["UCX"],"num_threads":4,"ucx_backend_params":{"ucx_error_handling_mode":"none"}}}]'
+      --kv-transfer-config.kv_connector_extra_config.connectors '[{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"cache_prefix":"dsv41-flash-0909-vllm-034-b200-nvfp4-v1","lookup_rpc_port":30135,"lookup_async":true,"lookup_prefetch_limit":32,"load_async":true}}]'
+    healthcheck:
+      test: [CMD, curl, -fsS, "http://127.0.0.1:30031/health"]
+      interval: 15s
+      timeout: 5s
+      start_period: 60m
+      retries: 8
+
+  decode:
+    image: vllm/vllm-openai:v0.34.0
+    network_mode: host
+    ipc: host
+    pid: host
+    uts: host
+    init: true
+    gpus: all
+    cap_add: [IPC_LOCK]
+    ulimits:
+      memlock: {soft: -1, hard: -1}
+    entrypoint: [vllm, serve, /weights]
+    depends_on:
+      mooncake-store: {condition: service_healthy}
+    environment:
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      HF_HUB_OFFLINE: "1"
+      PYTHONHASHSEED: "0"
+      VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+      VLLM_USE_RUST_FRONTEND: "0"
+      VLLM_NIXL_SIDE_CHANNEL_HOST: 127.0.0.1
+      VLLM_NIXL_SIDE_CHANNEL_PORT: "30141"
+      UCX_TLS: sm,self,cuda_copy,cuda_ipc
+      UCX_PROTO_INFO: "y"
+      UCX_CUDA_IPC_ENABLE_MNNVL: "n"
+      MOONCAKE_CONFIG_PATH: /etc/mooncake/store.json
+      VLLM_MOONCAKE_STORE_TIER_LOG: "1"
+    volumes:
+      - type: bind
+        source: /models/DeepSeek-V4.1-Flash
+        target: /weights
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./mooncake.vllm-b200.json
+        target: /etc/mooncake/store.json
+        read_only: true
+        bind:
+          create_host_path: false
+    # Decode получает KV через NIXL и сохраняет готовые блоки ответа в Mooncake.
+    # Engram размещён в ОЗУ. На шаг доступно до 128 запросов, для их роста предусмотрен резерв KV.
+    command: >-
+      --host 127.0.0.1
+      --port 30032
+      --distributed-executor-backend mp
+      --device-ids 4,5,6,7
+      --served-model-name deepseek-ai/DeepSeek-V4.1-Flash
+      --tokenizer-mode deepseek_v41
+      --reasoning-parser deepseek_v41
+      --default-chat-template-kwargs '{"reasoning_effort":50}'
+      --tool-call-parser deepseek_v41
+      --enable-auto-tool-choice
+      --tensor-parallel-size 4
+      --enable-expert-parallel
+      --enable-ep-weight-filter
+      --enable-eplb
+      --eplb-config '{"communicator":"torch_gloo"}'
+      --kernel-config '{"moe_backend":"deep_gemm_mega_moe"}'
+      --attention-config '{"backend":"FLASHMLA_MEGA_ATTN_DSV41","indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}'
+      --engram-config '{"cpu_offload":true}'
+      --speculative-config '{"method":"dspark","num_speculative_tokens":3,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}'
+      --max-model-len 400000
+      --gpu-memory-utilization 0.92
+      --kv-cache-dtype nvfp4_ds_mla
+      --enable-prefix-caching
+      --no-enable-extensible-kv-cache
+      --prefix-cache-retention-interval 1024
+      --enable-chunked-prefill
+      --max-num-batched-tokens 4096
+      --max-num-seqs 128
+      --max-num-inflight-kv-loads 4
+      --watermark 0.05
+      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":128}'
+      --kv-transfer-config.kv_connector MultiConnector
+      --kv-transfer-config.kv_role kv_consumer
+      --kv-transfer-config.kv_load_failure_policy fail
+      --kv-transfer-config.kv_connector_extra_config.connectors '[{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_buffer_device":"cuda","kv_connector_extra_config":{"backends":["UCX"],"num_threads":4,"ucx_backend_params":{"ucx_error_handling_mode":"none"}}}]'
+      --kv-transfer-config.kv_connector_extra_config.connectors '[{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"cache_prefix":"dsv41-flash-0909-vllm-034-b200-nvfp4-v1","lookup_rpc_port":30145,"enable_lookup":false,"save_decode_cache":true}}]'
+    healthcheck:
+      test: [CMD, curl, -fsS, "http://127.0.0.1:30032/health"]
+      interval: 15s
+      timeout: 5s
+      start_period: 60m
+      retries: 8
+
+  router:
+    image: vllm/vllm-router:v0.1.17
+    network_mode: host
+    init: true
+    entrypoint: [vllm-router]
+    depends_on:
+      prefill: {condition: service_healthy}
+      decode: {condition: service_healthy}
+    command: >-
+      --vllm-pd-disaggregation
+      --kv-connector nixl
+      --prefill http://127.0.0.1:30031
+      --decode http://127.0.0.1:30032
+      --policy round_robin
+      --request-timeout-secs 1800
+      --host 127.0.0.1
+      --port 8010
